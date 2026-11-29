@@ -232,6 +232,121 @@ def test_three_case_direction_scores(row, t0, build_df):
     assert "mixer_touch" in deposit["reasons"]
 
 
+def _isolated_score(df):
+    """Score a frame whose only points should be the mixer term."""
+    from scripts.monitor import run_engine_on_df
+
+    return run_engine_on_df(df, threshold=0.4)
+
+
+def test_mixer_decay_full_within_24h_and_floor_after_14d(row, t0, build_df):
+    """PERSONAL_LIKE, country CA, $2,500. No other rule fires.
+
+    Direct contact and a follow-up inside 24h score the full 55 / 72.
+    Seven days is on the linear taper. Thirty days sits on the 0.10 floor
+    and the reason string is still present.
+    """
+    from engine_v11_blockchain import CONFIG, mixer_decay_factor
+
+    direct = _isolated_score(build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+    ]))
+    assert direct.loc[0, "mixer_type"] == "mixer_deposit"
+    assert float(direct.loc[0, "mixer_age_hours"]) == 0.0
+    assert int(direct.loc[0, "risk_score"]) == 55
+
+    direct_wd = _isolated_score(build_df([
+        row(MIXER, ALICE, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+    ]))
+    assert direct_wd.loc[0, "mixer_type"] == "mixer_withdraw"
+    assert int(direct_wd.loc[0, "risk_score"]) == 72
+
+    within = _isolated_score(build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, CHARLIE, 2_500, t0 + timedelta(hours=24), country="CA", profile="PERSONAL_LIKE"),
+    ]))
+    assert within.loc[1, "mixer_type"] == "mixer_deposit"
+    assert float(within.loc[1, "mixer_age_hours"]) == 24.0
+    assert int(within.loc[1, "risk_score"]) == 55
+    assert "mixer_decay=1.000" in within.loc[1, "reasons"]
+
+    mid_dep = _isolated_score(build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, CHARLIE, 2_500, t0 + timedelta(days=7), country="CA", profile="PERSONAL_LIKE"),
+    ]))
+    mid_wd = _isolated_score(build_df([
+        row(MIXER, ALICE, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(DAVE, ALICE, 2_500, t0 + timedelta(days=7), country="CA", profile="PERSONAL_LIKE"),
+    ]))
+    factor_7d = mixer_decay_factor(7 * 24, CONFIG)
+    assert factor_7d == _factor_at_7_days()
+    assert float(mid_dep.loc[1, "mixer_age_hours"]) == 7 * 24
+    assert int(mid_dep.loc[1, "risk_score"]) == 32
+    assert int(mid_wd.loc[1, "risk_score"]) == 42
+    assert "mixer_touch" in mid_dep.loc[1, "reasons"]
+    assert "mixer_withdraw" in mid_wd.loc[1, "reasons"]
+
+    old = _isolated_score(build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, CHARLIE, 2_500, t0 + timedelta(days=30), country="CA", profile="PERSONAL_LIKE"),
+    ]))
+    assert old.loc[1, "mixer_type"] == "mixer_deposit"
+    assert int(old.loc[1, "risk_score"]) == 6
+    assert "mixer_touch" in old.loc[1, "reasons"]
+    assert "mixer_decay=0.100" in old.loc[1, "reasons"]
+    assert bool(old.loc[1, "mixer_flag"]) is True
+
+
+def _factor_at_7_days():
+    """1.0 at 24h, linear to 0.10 at 14d. Seven days is (168-24)/(336-24) of the way."""
+    full_h = 24.0
+    end_h = 14 * 24.0
+    age = 7 * 24.0
+    return 1.0 + (0.10 - 1.0) * ((age - full_h) / (end_h - full_h))
+
+
+def test_mixer_decay_config_changes_the_score(row, t0, build_df):
+    from engine_v11_blockchain import CONFIG, detect_mixer_touch, score_transactions
+
+    df = build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, CHARLIE, 2_500, t0 + timedelta(days=30), country="CA", profile="PERSONAL_LIKE"),
+    ])
+    flagged = detect_mixer_touch(df, CONFIG)
+    for col, value in (
+        ("tx_count_in_window", 1),
+        ("small_tx_count_in_window", 0),
+        ("small_tx_count_6h", 0),
+        ("fan_in_count", 1),
+    ):
+        flagged[col] = value
+    default = score_transactions(flagged, CONFIG)
+    tuned = score_transactions(flagged, {**CONFIG, "mixer_decay_floor": 0.50})
+    assert int(default.loc[1, "risk_score"]) == 6
+    assert int(tuned.loc[1, "risk_score"]) == 28
+
+
+def test_mixer_decay_uses_most_recent_contact(row, t0, build_df):
+    """A fresh deposit resets the age. A row before any contact is not flagged."""
+    earlier = _isolated_score(build_df([
+        row(ALICE, CHARLIE, 2_500, t0, country="CA", profile="PERSONAL_LIKE"),
+        row(ALICE, MIXER, 2_500, t0 + timedelta(days=2), country="CA",
+            is_known_mixer=True, profile="PERSONAL_LIKE"),
+    ]))
+    assert earlier.loc[0, "mixer_type"] == ""
+    assert int(earlier.loc[0, "risk_score"]) == 0
+
+    reset = _isolated_score(build_df([
+        row(ALICE, MIXER, 2_500, t0, country="CA", is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, MIXER, 2_500, t0 + timedelta(days=10), country="CA",
+            is_known_mixer=True, profile="PERSONAL_LIKE"),
+        row(ALICE, CHARLIE, 2_500, t0 + timedelta(days=10, hours=12), country="CA",
+            profile="PERSONAL_LIKE"),
+    ]))
+    assert float(reset.loc[2, "mixer_age_hours"]) == 12.0
+    assert int(reset.loc[2, "risk_score"]) == 55
+
+
 def test_infer_country_known_mixer_is_mx_dark():
     """Both fetchers share etherscan_fetcher.infer_country. Blockscout has no copy."""
     import etherscan_fetcher

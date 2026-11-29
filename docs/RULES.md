@@ -256,10 +256,16 @@ mixer_deposit. Mixer addresses are never depositor or
 withdrawal-recipient wallets.
 
 Score: mixer_deposit adds w_mixer_touch (55). mixer_withdraw adds
-w_mixer_touch * 1.3. The two amounts stay separate.
+w_mixer_touch * 1.3. Both are multiplied by mixer_decay_factor.
+The direct mixer row is age 0. A later row's age is hours since
+the wallet's most recent direct contact at or before that row.
+Full weight through mixer_decay_full_hours (24, the same value as
+mixer_window_hours). Then a linear taper to mixer_decay_floor at
+mixer_decay_end_days, and the floor after that. The flag is not
+removed by age.
 
-cfg["mixer_window_hours"] is read and not applied. Row age does
-not filter these flags.
+Rows that only precede the direct contact are not contaminated.
+A direct row stays age 0 even when the wallet has an older contact.
 ```
 
 ### `detect_novel_wallet_dump` — Novel Wallet Dump

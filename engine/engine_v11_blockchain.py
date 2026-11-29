@@ -177,7 +177,10 @@ CONFIG = {
     "layering_min_amount":       100,
 
     # ── v7 NEW Thresholds ──────
-    "mixer_window_hours":        24,   # look back 24hrs for mixer contact
+    "mixer_window_hours":        24,   # full-weight age for mixer exposure
+    "mixer_decay_full_hours":    24,   # 100% through this age; matches mixer_window_hours
+    "mixer_decay_end_days":      14,   # linear taper reaches the floor at this age
+    "mixer_decay_floor":         0.10, # stays here afterward so history still scores
     "bridge_window_hours":       6,    # 6hrs to spot rapid bridge hopping
     "bridge_hop_threshold":      2,    # 2+ bridge contracts = flag
     "peel_window_hours":         12,   # 12hrs to trace a peel chain
@@ -626,16 +629,21 @@ def detect_mixer_touch(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     withdrawal-recipient wallets.
 
     Score: mixer_deposit adds w_mixer_touch (55). mixer_withdraw adds
-    w_mixer_touch * 1.3. The two amounts stay separate.
+    w_mixer_touch * 1.3. Both are multiplied by mixer_decay_factor.
+    The direct mixer row is age 0. A later row's age is hours since
+    the wallet's most recent direct contact at or before that row.
+    Full weight through mixer_decay_full_hours (24, the same value as
+    mixer_window_hours). Then a linear taper to mixer_decay_floor at
+    mixer_decay_end_days, and the floor after that. The flag is not
+    removed by age.
 
-    cfg["mixer_window_hours"] is read and not applied. Row age does
-    not filter these flags.
+    Rows that only precede the direct contact are not contaminated.
+    A direct row stays age 0 even when the wallet has an older contact.
     """
     df = df.copy()
     df["mixer_flag"] = False
     df["mixer_type"] = ""
-    # Lookback is configured and intentionally unused. See the docstring.
-    window = timedelta(hours=cfg["mixer_window_hours"])
+    df["mixer_age_hours"] = 0.0
 
     mixer_addrs = _mixer_address_set()
     sender_l = df["sender_id"].map(_normalize_addr) if "sender_id" in df.columns else pd.Series("", index=df.index)
@@ -669,11 +677,46 @@ def detect_mixer_touch(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     print(f"[MIXER] Direct contacts — depositors: {len(depositors)} | withdrawal recipients: {len(recipients)}")
 
     # Contamination applies only where this row is not itself a direct
-    # mixer contact. Withdrawal still wins when a row is both a
-    # depositor's later send and a payment to a withdrawal recipient.
+    # mixer contact, and only at or after a direct contact. Withdrawal
+    # still wins when a row is both a depositor's later send and a
+    # payment to a withdrawal recipient. Age is hours since the latest
+    # such contact. The direct row itself stays at age 0.
     direct = df["mixer_type"].ne("")
-    df.loc[~direct & sender_l.isin(depositors), "mixer_type"] = "mixer_deposit"
-    df.loc[~direct & receiver_l.isin(recipients), "mixer_type"] = "mixer_withdraw"
+    has_ts = "timestamp" in df.columns
+    ts = pd.to_datetime(df["timestamp"]) if has_ts else None
+    deposit_times: dict[str, list] = {}
+    recipient_times: dict[str, list] = {}
+    if ts is not None:
+        for idx in df.index[into_mixer & ~sender_is_mx]:
+            sid = sender_l.at[idx]
+            if sid in depositors:
+                deposit_times.setdefault(sid, []).append(ts.at[idx])
+        for idx in df.index[from_mixer & ~receiver_is_mx]:
+            rid = receiver_l.at[idx]
+            if rid in recipients:
+                recipient_times.setdefault(rid, []).append(ts.at[idx])
+
+    for idx in df.index:
+        if bool(direct.at[idx]):
+            continue
+        sid = sender_l.at[idx]
+        rid = receiver_l.at[idx]
+        row_ts = ts.at[idx] if ts is not None else None
+        wd_prior = recipient_times.get(rid, [])
+        dep_prior = deposit_times.get(sid, [])
+        if row_ts is not None:
+            wd_prior = [t for t in wd_prior if t <= row_ts]
+            dep_prior = [t for t in dep_prior if t <= row_ts]
+        if wd_prior:
+            df.at[idx, "mixer_type"] = "mixer_withdraw"
+            if row_ts is not None:
+                age_h = (row_ts - max(wd_prior)).total_seconds() / 3600.0
+                df.at[idx, "mixer_age_hours"] = max(0.0, age_h)
+        elif dep_prior:
+            df.at[idx, "mixer_type"] = "mixer_deposit"
+            if row_ts is not None:
+                age_h = (row_ts - max(dep_prior)).total_seconds() / 3600.0
+                df.at[idx, "mixer_age_hours"] = max(0.0, age_h)
 
     df["mixer_flag"] = df["mixer_type"].ne("")
     flagged = int(df["mixer_flag"].sum())
@@ -1941,6 +1984,34 @@ def detect_exchange_avoidance(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     return df
 
 
+def mixer_decay_factor(age_hours, cfg) -> float:
+    """Scale a mixer score by how old the direct contact is.
+
+    1.0 through mixer_decay_full_hours (default 24, same number as
+    mixer_window_hours). Linear from there to mixer_decay_floor at
+    mixer_decay_end_days. The floor continues after that day, so an
+    old contact still adds a small score and keeps its reason.
+    """
+    try:
+        age = float(age_hours)
+    except (TypeError, ValueError):
+        age = 0.0
+    if age != age or age < 0:  # NaN
+        age = 0.0
+    full_h = float(cfg.get("mixer_decay_full_hours", cfg.get("mixer_window_hours", 24)))
+    end_h = float(cfg.get("mixer_decay_end_days", 14)) * 24.0
+    floor = float(cfg.get("mixer_decay_floor", 0.10))
+    if floor < 0.0:
+        floor = 0.0
+    if floor > 1.0:
+        floor = 1.0
+    if age <= full_h:
+        return 1.0
+    if end_h <= full_h or age >= end_h:
+        return floor
+    return 1.0 + (floor - 1.0) * ((age - full_h) / (end_h - full_h))
+
+
 def is_scored_foreign(country, home_country: str) -> bool:
     """Whether a country code counts as foreign for scoring.
 
@@ -1992,13 +2063,18 @@ def score_row(row, cfg):
     # ── v7 NEW rules ──────────────────────────
     if row.get("mixer_flag", False):
         mixer_type = row.get("mixer_type", "mixer_deposit")
-        if mixer_type == "mixer_withdraw":
-            # Receiving from a mixer = money post-laundering = CRITICAL boost
-            score   += cfg["w_mixer_touch"] * 1.3
-            reasons += "mixer_withdraw;"
-        else:
-            score   += cfg["w_mixer_touch"]
-            reasons += "mixer_touch;"
+        try:
+            age_h = float(row.get("mixer_age_hours", 0) or 0)
+        except (TypeError, ValueError):
+            age_h = 0.0
+        if age_h != age_h or age_h < 0:
+            age_h = 0.0
+        factor = mixer_decay_factor(age_h, cfg)
+        # Deposit 55 and withdrawal 55*1.3 share this factor.
+        base = cfg["w_mixer_touch"] * (1.3 if mixer_type == "mixer_withdraw" else 1.0)
+        score += base * factor
+        label = "mixer_withdraw" if mixer_type == "mixer_withdraw" else "mixer_touch"
+        reasons += f"{label};mixer_age_h={age_h:.1f};mixer_decay={factor:.3f};"
 
     if row.get("bridge_flag", False):
         hop_count = row.get("bridge_hop_count", 2)
