@@ -83,7 +83,7 @@ When both addresses are known mixers, the row is `mixer_withdraw` (funds left a 
 
 Later sends by a depositor stay `mixer_deposit`. Later receipts by a withdrawal recipient stay `mixer_withdraw`. If a row that is not itself a mixer contact is both, the withdrawal label wins. A direct send into a mixer stays `mixer_deposit`. Mixer addresses are never depositor wallets and never withdrawal-recipient wallets.
 
-`cfg["mixer_window_hours"]` is still read and still unused.
+`mixer_window_hours` is 24. It is no longer an unused local. Scoring uses that same 24 hours as the full-weight plateau. See [Time decay](#time-decay).
 
 ### The three $2,500 cases
 
@@ -91,13 +91,51 @@ Same engine path and the same rows as the table above. Before in this table is t
 
 | Sample | Before (overwrite) | After (direction) |
 | --- | --- | --- |
-| Mixer sends $2,500. Country `MX_DARK`, flag true, profile `HIGH_RISK` (multiplier 1.0). | 72 HIGH. `mixer_withdraw`. Reason: `profile_HIGH_RISK;foreign_country;foreign_context_only;mixer_withdraw;` | 72 HIGH. `mixer_withdraw`. Same reason. The sender address is the mixer, so the label was already the exit. |
-| Thirty minutes later, an unrelated wallet sends $2,500 to that receiver. Country `US`, flag false, profile `PERSONAL_LIKE`. | 72 HIGH. `mixer_withdraw`. Reason: `profile_PERSONAL_LIKE;foreign_country;foreign_context_only;mixer_withdraw;` | 72 HIGH. `mixer_withdraw`. Same reason. The customer is a withdrawal recipient. The mixer address is not. |
-| User sends $2,500 to the mixer. Country `UNKNOWN`, flag true, profile `PERSONAL_LIKE`. | 72 HIGH. `mixer_withdraw` (the mixer contract was in the withdrawer set). Reason: `profile_PERSONAL_LIKE;mixer_withdraw;` | 55 MEDIUM. `mixer_deposit`. Reason: `profile_PERSONAL_LIKE;mixer_touch;` |
+| Mixer sends $2,500. Country `MX_DARK`, flag true, profile `HIGH_RISK` (multiplier 1.0). | 72 HIGH. `mixer_withdraw`. Reason: `profile_HIGH_RISK;foreign_country;foreign_context_only;mixer_withdraw;` | 72 HIGH. `mixer_withdraw`. The sender address is the mixer, so the label was already the exit. Age 0, decay 1. Reason ends `mixer_withdraw;mixer_age_h=0.0;mixer_decay=1.000;` |
+| Thirty minutes later, an unrelated wallet sends $2,500 to that receiver. Country `US`, flag false, profile `PERSONAL_LIKE`. | 72 HIGH. `mixer_withdraw`. Reason: `profile_PERSONAL_LIKE;foreign_country;foreign_context_only;mixer_withdraw;` | 72 HIGH. `mixer_withdraw`. The customer is a withdrawal recipient. Age 0.5h is inside the full-weight window. Reason ends `mixer_withdraw;mixer_age_h=0.5;mixer_decay=1.000;` |
+| User sends $2,500 to the mixer. Country `UNKNOWN`, flag true, profile `PERSONAL_LIKE`. | 72 HIGH. `mixer_withdraw` (the mixer contract was in the withdrawer set). Reason: `profile_PERSONAL_LIKE;mixer_withdraw;` | 55 MEDIUM. `mixer_deposit`. Age 0. Reason: `profile_PERSONAL_LIKE;mixer_touch;mixer_age_h=0.0;mixer_decay=1.000;` |
 
 Foreign context on the first two rows is still 0. `UNKNOWN` on the deposit is still not foreign and not high-risk. A stored exit that still has country `XX`, flag true, and a mixer sender still scores 102 CRITICAL (`mixer_withdraw` 71.5 plus amplified high-risk 30). A deposit into the mixer no longer takes that withdrawal term.
 
 An isolated check with profile `PERSONAL_LIKE`, country `CA` (home, so foreign adds 0), and $2,500: send-to-mixer scores 55, mixer-send scores 72. That is `test_deposit_scores_55_and_withdrawal_scores_72`.
+
+`is_known_mixer` was added beside the `MX_DARK` path. It did not replace that country check. A truthy flag selects a mixer contact when the address roster can say which side is the mixer. Country `MX_DARK` still means the sender is the mixer when the receiver address is not a known mixer. Fetchers now write `MX_DARK` for a known mixer sender (`71ededa`), so a freshly fetched exit hits both signals and they agree.
+
+## Time decay
+
+Old mixer exposure still flags, and it no longer scores as if the contact just happened. `mixer_window_hours` (24) is the full-weight plateau. The knobs Hash can tune are separate CONFIG entries with the same starting 24:
+
+- `mixer_decay_full_hours` = 24
+- `mixer_decay_end_days` = 14
+- `mixer_decay_floor` = 0.10
+
+Age is hours from the wallet's most recent relevant direct contact, at or before the scored row, to that row's timestamp. The direct mixer row itself is age 0. A depositor's later send uses that sender's latest deposit. A withdrawal recipient's later receipt uses that receiver's latest exit. When a non-direct row is both, the withdrawal label wins and the age is the exit's age. A row that only precedes the contact is not flagged.
+
+Deposit base is 55. Withdrawal base is `55 * 1.3` = 71.5. Both multiply by the same factor. `score_row` rounds the total once, with the profile multiplier (1.0 for `PERSONAL_LIKE` and for the `HIGH_RISK` profile name, which is not in `PROFILE_CONFIG`). The reason string keeps the label plus `mixer_age_h` and `mixer_decay`. The flag stays on at every age.
+
+Factor, for age in hours:
+
+- age ≤ 24: 1
+- age ≥ 14 × 24: `mixer_decay_floor` (0.10)
+- otherwise: `1 + (0.10 - 1) * (age - 24) / (14 * 24 - 24)`
+
+After day 14 the factor stays at 0.10. The choice is a floor above 0, so history still shows the reason and a small score. It does not drop to 0 points.
+
+`detect_mixer_touch` writes `mixer_age_hours`. `score_row` applies the factor. `engine/explain.py` uses the same function, so the point breakdown matches. The monitor, Streamlit, `pipeline.py`, `scripts/backtest.py`, and the engine CLI all call `detect_mixer_touch` and then `score_transactions`, which calls `score_row`. One scoring path.
+
+Measured with `run_engine_on_df`, `FEEDS_OFFLINE=1`, profile `PERSONAL_LIKE`, country `CA`, $2,500. The direct row is the 0h line. The other lines are a later row that many hours after the contact. Integer scores are what the engine stored.
+
+| Age | Factor | Deposit points | Deposit score | Withdrawal points | Withdrawal score |
+| --- | --- | --- | --- | --- | --- |
+| 0h | 1 | 55 | 55 | 71.5 | 72 |
+| 24h | 1 | 55 | 55 | 71.5 | 72 |
+| 3d (72h) | 0.861538 | 47.3846 | 47 | 61.6 | 62 |
+| 7d (168h) | 0.584615 | 32.1538 | 32 | 41.8 | 42 |
+| 10d (240h) | 0.376923 | 20.7308 | 21 | 26.95 | 27 |
+| 14d (336h) | 0.10 | 5.5 | 6 | 7.15 | 7 |
+| 30d (720h) | 0.10 | 5.5 | 6 | 7.15 | 7 |
+
+The reason string prints the factor to three decimals (`0.862` at 3d, `0.585` at 7d, `0.377` at 10d, `0.100` at the floor). Raising `mixer_decay_floor` from 0.10 to 0.50 moves the 30-day deposit score from 6 to 28.
 
 ## Recommendation, not done
 
@@ -129,13 +167,17 @@ The lookback was not turned on. Applying it would drop older contacts, and the a
 - `MX_DARK` with a known-mixer receiver is a deposit; `MX_DARK` with neither address in the roster treats the sender as the mixer and does not store that sender as a customer
 - a flag with an unknown side is `mixer_deposit` and does not contaminate either wallet
 - profile `PERSONAL_LIKE`, country `CA`, $2,500: deposit scores 55 and withdrawal scores 72
-- the 24 hour setting does not drop a 48 hour-later depositor send
+- the 24 hour setting does not drop a 48 hour-later depositor send; that row is inside the taper, not deleted
+- a direct contact and a row at 24h score the full 55 or 72; a row at 7 days scores 32 (deposit) or 42 (withdrawal); a row at 30 days scores the 0.10 floor (6) and still carries `mixer_touch` and `mixer_decay=0.100`
+- setting `mixer_decay_floor` to 0.50 changes that 30-day deposit from 6 to 28
+- a row that only precedes the contact is not flagged; a newer direct contact resets the age
 - `infer_country` returns `MX_DARK` for every `KNOWN_MIXERS` address, `UNKNOWN` for an unrecognized address, `BRIDGE` for a known bridge, and the blockscout import is the same function object
 
 Full suite, `FEEDS_OFFLINE=1`, `pytest tests/` and `ruff check engine scripts tests` (the CI lint paths).
 
 - Before the flag and tag fixes, on `main` at `243a98d`: ruff passed. 172 passed, 1 skipped, 0 failed.
 - Before the direction fix, on this branch at `36a950a`: ruff passed. 182 passed, 1 skipped, 0 failed.
-- After the direction fix: ruff passed. 184 passed, 1 skipped, 0 failed.
+- Before time decay, on this branch at `8640ff3`: ruff passed. 184 passed, 1 skipped, 0 failed.
+- After time decay: ruff passed. 187 passed, 1 skipped, 0 failed.
 
 The skip is `tests/test_graph_features.py`, which skips when `networkx` is not installed. Both runs skipped that one test.
