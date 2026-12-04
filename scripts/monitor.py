@@ -1,11 +1,22 @@
 """
 monitor.py — Scheduled AML Monitoring Pipeline
 ================================================
-Runs etherscan_fetcher + blockscout_fetcher on a watchlist of addresses,
-feeds results to the engine, and generates alert reports.
+Fetches each watchlist address from Blockscout's public API (no API key),
+scores the rows, and writes an alert report under data/monitoring/.
+
+Graph expansion is not used. Each address endpoint returns that address's
+own normal transactions, internal ETH transfers, and token transfers.
+Pagination follows next_page_params. A per-stream item cap stops addresses
+whose history is hundreds of thousands of rows.
+
+The script does not push to git and does not send notifications. The
+workflow's "Commit alerts" step is separate. `--dry-run` (or
+AML_MONITOR_DRY_RUN=1) still writes the report inside the working tree
+and does not update config/watchlist.json.
 
 Usage:
   python scripts/monitor.py                    # Run full watchlist
+  python scripts/monitor.py --dry-run          # Same fetch and score, no watchlist write
   python scripts/monitor.py --address 0xABC    # Single address check
   python scripts/monitor.py --status           # Show last run status
 """
@@ -30,7 +41,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "engine"))
 
-from etherscan_fetcher import fetch_live_data
 from scripts.blockscout_fetcher import fetch_and_build as blockscout_fetch
 
 NOW = datetime.now()
@@ -39,6 +49,39 @@ TIME_STR = NOW.strftime("%Y-%m-%d %H:%M:%S")
 
 CONFIG_PATH = os.path.join(ROOT, "config", "watchlist.json")
 MONITORING_DIR = os.path.join(ROOT, "data", "monitoring")
+
+# Per stream (normal, internal, token), not per address. Pagination still
+# walks every cursor until this many items or until next_page_params is
+# null. 10_000 is 200 pages of 50. Ronin's full history fits. The
+# structuring address (~973k txs) and the watchlist's "Bitfinex" address
+# (Blockscout tags it as Aave V1 Lending Pool Core, ~484k token transfers)
+# do not, and an uncapped pull does not fit a monitor cycle.
+BLOCKSCOUT_ITEM_CAP = 10_000
+
+RULE_FLAGS = (
+    ("layering_flag", "layering"),
+    ("mixer_flag", "mixer_touch"),
+    ("bridge_flag", "bridge_hops"),
+    ("peel_flag", "peel_chain"),
+    ("novel_dump_flag", "novel_wallet_dump"),
+    ("conc_inflow_flag", "concentrated_inflow"),
+    ("ofac_flag", "ofac_hit"),
+    ("flash_flag", "flash_loan_burst"),
+    ("burst_flag", "coordinated_burst"),
+    ("dormant_flag", "dormant_activation"),
+    ("wash_flag", "wash_cycle"),
+    ("smurf_flag", "smurfing"),
+    ("exit_rush_flag", "exit_rush"),
+    ("rapid_flag", "rapid_succession"),
+    ("high_risk_country_flag", "high_risk_country"),
+    ("ex_avoid_flag", "exchange_avoidance"),
+    ("deep_peel_flag", "layering_deep"),
+    ("phish_flag", "phish_hit"),
+    ("tranching_flag", "sub_threshold_tranching"),
+    ("cadence_flag", "machine_cadence"),
+    ("sybil_flag", "sybil_fan_in"),
+    ("drainer_flag", "drainer_signature"),
+)
 
 
 def load_watchlist() -> dict:
@@ -128,11 +171,86 @@ def run_engine_on_df(df: pd.DataFrame, threshold: float = 0.7) -> pd.DataFrame:
     return df
 
 
-def generate_alert_report(results: list, threshold: float) -> str:
+def _seed_graph(df: pd.DataFrame, seed: str) -> dict:
+    """How far a forward path can go inside this address's own rows.
+
+    Classic peel_chain needs three transfers (A→B, B→C, C→D). Those edges
+    are present only when each hop's sender and receiver both appear in
+    this address's history. `path_of_3_edges` is that structural check,
+    without the amount or time rules.
+    """
+    if df is None or df.empty:
+        return {
+            "intermediaries": 0,
+            "path_of_3_edges": False,
+            "search_capped": False,
+        }
+    seed = seed.lower()
+    senders = df["sender_id"].astype(str).str.lower()
+    receivers = df["receiver_id"].astype(str).str.lower()
+    adj: dict[str, set[str]] = {}
+    for sender, receiver in zip(senders, receivers, strict=True):
+        adj.setdefault(sender, set()).add(receiver)
+    intermediaries = (set(adj) & set(receivers)) - {seed}
+    found = False
+    checks = 0
+    capped = False
+    for tos in adj.values():
+        for receiver in tos:
+            checks += 1
+            if checks > 200_000:
+                capped = True
+                break
+            mids = adj.get(receiver)
+            if not mids:
+                continue
+            for nxt in mids:
+                checks += 1
+                if checks > 200_000:
+                    capped = True
+                    break
+                if adj.get(nxt):
+                    found = True
+                    break
+            if found or capped:
+                break
+        if found or capped:
+            break
+    return {
+        "intermediaries": len(intermediaries),
+        "path_of_3_edges": found,
+        "search_capped": capped,
+    }
+
+
+def _fmt_stream(stats: dict, name: str) -> str:
+    stream = (stats.get("streams") or {}).get(name) or {}
+    if not stream:
+        return "not run"
+    if stream.get("truncated"):
+        state = "truncated at cap"
+    elif stream.get("complete"):
+        state = "complete"
+    else:
+        state = "partial"
+    errors = stream.get("errors") or 0
+    err = f", errors {errors}" if errors else ""
+    return f"{stream.get('fetched', 0)} raw / {stream.get('pages', 0)} pages ({state}{err})"
+
+
+def generate_alert_report(results: list, threshold: float, dry_run: bool = False) -> str:
     """Generate human-readable alert report from monitoring results."""
     report = f"# AML Monitoring Alert Report — {DATE_STR}\n\n"
+    if dry_run:
+        report += (
+            "**TEST DRY RUN.** Blockscout public API, no API key. "
+            "Watchlist timestamps were not updated. This process does not "
+            "push to git and does not send notifications.\n\n"
+        )
     report += f"**Run time:** {TIME_STR}\n"
-    report += f"**Alert threshold:** {threshold}\n\n"
+    report += f"**Alert threshold:** {threshold}\n"
+    report += "**Fetch:** Blockscout `/api/v2` (normal, internal, token). `expand_hops` is not used.\n"
+    report += f"**Item cap per stream:** {BLOCKSCOUT_ITEM_CAP}\n\n"
     report += "---\n\n"
 
     total_alerts = 0
@@ -145,9 +263,38 @@ def generate_alert_report(results: list, threshold: float) -> str:
         df = entry.get("df")
         error = entry.get("error")
 
+        stats = entry.get("fetch_stats") or {}
+        graph = entry.get("graph") or {}
+
         report += f"## {label}\n"
         report += f"**Address:** `{address}`\n"
         report += f"**Source:** {source}\n"
+        if entry.get("watchlist_source"):
+            report += f"**Watchlist source field:** {entry['watchlist_source']}\n"
+        if stats:
+            counters = stats.get("counters") or {}
+            report += f"**On-chain counters:** `{counters}`\n"
+            report += f"**Normal txs:** {_fmt_stream(stats, 'normal')}\n"
+            report += f"**Internal transfers:** {_fmt_stream(stats, 'internal')}\n"
+            report += f"**Token transfers:** {_fmt_stream(stats, 'token')}\n"
+            rows = stats.get("rows") or {}
+            report += (
+                f"**Rows after filters:** {rows.get('total', 0)} "
+                f"(normal {rows.get('normal', 0)}, internal {rows.get('internal', 0)}, "
+                f"token {rows.get('token', 0)}; token rows at $0: {stats.get('token_rows_usd_zero', 0)})\n"
+            )
+            report += f"**Date range:** {stats.get('timestamp_min')} → {stats.get('timestamp_max')}\n"
+            report += f"**ETH price used:** {stats.get('eth_price_usd')}\n"
+            report += f"**Seed-touch ratio:** {stats.get('seed_touch_ratio')}\n"
+        if graph:
+            report += (
+                f"**Graph:** intermediaries that both send and receive in this frame: "
+                f"{graph.get('intermediaries')}; a 3-edge forward path exists: "
+                f"{graph.get('path_of_3_edges')}"
+            )
+            if graph.get("search_capped"):
+                report += " (search capped)"
+            report += "\n"
 
         if error:
             report += f"**Status:** Error — {error}\n\n---\n\n"
@@ -167,7 +314,18 @@ def generate_alert_report(results: list, threshold: float) -> str:
         total_alerts += n_alerts
 
         report += f"**Transactions scanned:** {n_total}\n"
-        report += f"**Alerts triggered:** {n_alerts}\n\n"
+        report += f"**Alerts triggered:** {n_alerts}\n"
+        if "risk_score" in df.columns and n_total:
+            report += (
+                f"**Score range:** {int(df['risk_score'].min())}–{int(df['risk_score'].max())} "
+                f"(median {float(df['risk_score'].median()):.0f})\n"
+            )
+        report += "\n**Rules fired (row counts):**\n\n"
+        for col, name in RULE_FLAGS:
+            count = int(df[col].fillna(False).astype(bool).sum()) if col in df.columns else 0
+            if count or name in {"peel_chain", "layering_deep"}:
+                report += f"- `{name}`: {count}\n"
+        report += "\n"
 
         if n_alerts > 0:
             # Risk breakdown
@@ -198,6 +356,27 @@ def generate_alert_report(results: list, threshold: float) -> str:
                         report += f"  - Signals: {', '.join(signals[:5])}\n"
                 report += "\n"
 
+        peel_count = int(df["peel_flag"].fillna(False).astype(bool).sum()) if "peel_flag" in df.columns else 0
+        report += f"### peel_chain\n\nRows flagged: {peel_count}\n\n"
+        if peel_count:
+            shown = 0
+            flagged = df[df["peel_flag"].astype(bool)]
+            for chain, group in flagged.groupby(flagged["peel_chain"].astype(str)):
+                report += f"Chain `{chain}`\n\n"
+                ordered = group.sort_values("timestamp")
+                for _, row in ordered.iterrows():
+                    kind = row.get("transfer_kind", "")
+                    symbol = row.get("token_symbol", "")
+                    report += (
+                        f"- {row.get('timestamp')} {kind} {symbol} "
+                        f"`{row.get('sender_id')}` → `{row.get('receiver_id')}` "
+                        f"${float(row.get('amount', 0)):,.2f}\n"
+                    )
+                report += "\n"
+                shown += 1
+                if shown >= 20:
+                    report += "Further peel chains omitted.\n\n"
+                    break
         report += "---\n\n"
 
     # Summary
@@ -210,8 +389,15 @@ def generate_alert_report(results: list, threshold: float) -> str:
     return report
 
 
-def monitor_watchlist(config: dict, api_key: str = "") -> list:
-    """Run monitoring on all addresses in the watchlist."""
+def monitor_watchlist(config: dict, api_key: str = "", dry_run: bool = False) -> list:
+    """Run monitoring on all addresses in the watchlist.
+
+    Every address is fetched from Blockscout. `api_key` is ignored. The
+    Etherscan path, including `expand_hops`, is not called. `dry_run`
+    skips the watchlist timestamp write. The alert markdown is still
+    written under the configured output directory.
+    """
+    del api_key  # The Blockscout public API does not use a key.
     addresses = config.get("addresses", [])
     threshold = config.get("alert_threshold", 0.7)
     output_dir = config.get("output_dir", "data/monitoring/")
@@ -224,47 +410,49 @@ def monitor_watchlist(config: dict, api_key: str = "") -> list:
         address = entry["address"]
         label = entry.get("label", address[:10])
         chain = entry.get("chain", 1)
-        source = entry.get("source", "etherscan")
+        watchlist_source = entry.get("source", "etherscan")
 
         print(f"\n{'─'*50}")
         print(f"  Monitoring: {label}")
         print(f"  Address: {address}")
-        print(f"  Source: {source} (chain {chain})")
+        print(f"  Fetch: blockscout (chain {chain}), watchlist source was {watchlist_source}")
+        print("  expand_hops: disabled")
         print(f"{'─'*50}")
 
         try:
-            if source == "blockscout":
-                csv_path = os.path.join(ROOT, output_dir, f"{label.replace(' ', '_')}_{DATE_STR}.csv")
-                df = blockscout_fetch(
-                    address=address,
-                    chain_id=chain,
-                    limit=200,
-                    output_path=csv_path,
-                )
-            else:
-                csv_path = os.path.join(ROOT, output_dir, f"{label.replace(' ', '_')}_{DATE_STR}.csv")
-                df = fetch_live_data(
-                    addresses=[address],
-                    api_key=api_key,
-                    limit=200,
-                    expand_hops=False,
-                    output_path=csv_path,
-                )
+            csv_path = os.path.join(ROOT, output_dir, f"{label.replace(' ', '_')}_{DATE_STR}.csv")
+            df = blockscout_fetch(
+                address=address,
+                chain_id=chain,
+                limit=None,
+                max_items=BLOCKSCOUT_ITEM_CAP,
+                output_path=csv_path,
+            )
+            fetch_stats = {}
+            if df is not None:
+                fetch_stats = dict(getattr(df, "attrs", {}).get("fetch_stats") or {})
 
             if df is not None and not df.empty:
                 scored_df = run_engine_on_df(df.copy(), threshold)
+                # copy() keeps columns; attrs are not required after this.
                 results.append({
                     "label": label,
                     "address": address,
-                    "source": source,
+                    "source": "blockscout",
+                    "watchlist_source": watchlist_source,
                     "df": scored_df,
+                    "fetch_stats": fetch_stats,
+                    "graph": _seed_graph(scored_df, address),
                 })
             else:
                 results.append({
                     "label": label,
                     "address": address,
-                    "source": source,
+                    "source": "blockscout",
+                    "watchlist_source": watchlist_source,
                     "df": None,
+                    "fetch_stats": fetch_stats,
+                    "graph": {},
                 })
 
         except Exception as e:
@@ -272,7 +460,8 @@ def monitor_watchlist(config: dict, api_key: str = "") -> list:
             results.append({
                 "label": label,
                 "address": address,
-                "source": source,
+                "source": "blockscout",
+                "watchlist_source": watchlist_source,
                 "error": str(e),
             })
 
@@ -283,11 +472,14 @@ def monitor_watchlist(config: dict, api_key: str = "") -> list:
 
         time.sleep(1)  # Rate limit buffer
 
-    # Save updated timestamps
-    save_watchlist(config)
+    if dry_run:
+        print("[DRY-RUN] config/watchlist.json was not updated.")
+        print("[DRY-RUN] No git push and no notification. The workflow commit step is not part of this script.")
+    else:
+        save_watchlist(config)
 
     # Generate report
-    report = generate_alert_report(results, threshold)
+    report = generate_alert_report(results, threshold, dry_run=dry_run)
     report_path = os.path.join(ROOT, output_dir, f"alert-{DATE_STR}.md")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report)
@@ -322,11 +514,23 @@ def print_status(config: dict):
     print(f"\n{'='*50}")
 
 
+def _env_dry_run() -> bool:
+    return os.environ.get("AML_MONITOR_DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+
+
 def main():
     parser = argparse.ArgumentParser(description="AML Monitoring Pipeline")
     parser.add_argument("--address", type=str, help="Single address to check (bypasses watchlist)")
-    parser.add_argument("--api-key", type=str, default=os.environ.get("ETHERSCAN_API_KEY", ""), help="Etherscan API key")
     parser.add_argument("--status", action="store_true", help="Show last run status")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Fetch and score, write the alert report in the working tree, "
+            "and do not update watchlist.json. Also enabled by AML_MONITOR_DRY_RUN=1. "
+            "This script never pushes or sends notifications."
+        ),
+    )
     args = parser.parse_args()
 
     config = load_watchlist()
@@ -341,10 +545,10 @@ def main():
             "address": args.address,
             "label": f"Manual_{args.address[:10]}",
             "chain": 1,
-            "source": "etherscan",
+            "source": "blockscout",
         }]
 
-    monitor_watchlist(config, api_key=args.api_key)
+    monitor_watchlist(config, dry_run=args.dry_run or _env_dry_run())
 
 
 if __name__ == "__main__":

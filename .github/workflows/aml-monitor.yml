@@ -30,10 +30,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Test branch: watchlist fetch is Blockscout's public API.
+      # No API key. expand_hops stays off. Each stream (normal, internal,
+      # token) paginates with next_page_params and stops at 10_000 items,
+      # because two watchlist addresses have 1e5–1e6 rows. The 10-minute
+      # job limit can still be tight if Blockscout returns 429/500.
       - name: Run AML monitor
         run: python scripts/monitor.py
-        env:
-          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
 
       # Raw per-run CSVs stay gitignored. A day is a few hundred KB
       # (the 2026-11-26 run scanned 320 rows, on the order of 100 KB,
