@@ -695,8 +695,19 @@ def detect_peel_chain(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             next_row   = candidates.iloc[0]
             next_idx   = candidates.index[0]
 
+            # A zero or missing amount cannot be a peel hop. Token rows
+            # priced at $0 (no exchange rate) used to raise ZeroDivisionError
+            # here and abort the rest of the monitor score for that address.
+            try:
+                current_amount = float(current_row["amount"])
+                next_amount = float(next_row["amount"])
+            except (TypeError, ValueError):
+                break
+            if current_amount <= 0:
+                break
+
             # Amount check: did the amount shrink by 1–12%?
-            peel_ratio = (current_row["amount"] - next_row["amount"]) / current_row["amount"]
+            peel_ratio = (current_amount - next_amount) / current_amount
             if not (0.001 <= peel_ratio <= max_peel):
                 break   # amount didn't change correctly — not a peel
 
