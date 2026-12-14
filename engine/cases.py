@@ -232,7 +232,7 @@ class CaseManager:
                 (limit,),
             )
             cols = [c[0] for c in cur.description]
-            return [dict(zip(cols, r, strict=False)) for r in cur.fetchall()]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def case(self, case_id: int) -> dict[str, Any] | None:
         with closing(self._connect()) as con:
@@ -241,7 +241,7 @@ class CaseManager:
             if not row:
                 return None
             cols = [c[0] for c in cur.description]
-            out = dict(zip(cols, row, strict=False))
+            out = dict(zip(cols, row))
             cur = con.execute(
                 "SELECT tx_id, added_at FROM case_alerts WHERE case_id = ? ORDER BY added_at",
                 (case_id,),

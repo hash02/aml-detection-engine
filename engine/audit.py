@@ -160,7 +160,7 @@ class AuditLog:
                     (limit,),
                 )
                 cols = [c[0] for c in cur.description]
-                return [dict(zip(cols, r, strict=False)) for r in cur.fetchall()]
+                return [dict(zip(cols, r)) for r in cur.fetchall()]
         except Exception as e:  # noqa: BLE001
             log.warning("audit: fetch failed: %s", e)
             return []
