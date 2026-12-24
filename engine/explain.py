@@ -74,10 +74,16 @@ def score_breakdown(row: dict[str, Any], cfg: dict[str, Any]) -> list[dict[str, 
         parts.append({"rule": "layering_cycle", "points": cfg["w_layering"],
                       "detail": str(row.get("layering_chain", ""))[:120]})
     if row.get("mixer_flag"):
+        from engine_v11_blockchain import mixer_decay_factor
         mtype = row.get("mixer_type", "mixer_deposit")
         mult  = 1.3 if mtype == "mixer_withdraw" else 1.0
-        parts.append({"rule": mtype, "points": cfg["w_mixer_touch"] * mult,
-                      "detail": "known mixer counterparty"})
+        try:
+            age_h = float(row.get("mixer_age_hours") or 0)
+        except (TypeError, ValueError):
+            age_h = 0.0
+        factor = mixer_decay_factor(age_h, cfg)
+        parts.append({"rule": mtype, "points": cfg["w_mixer_touch"] * mult * factor,
+                      "detail": f"age_h={age_h:.1f};decay={factor:.3f}"})
     if row.get("bridge_flag"):
         hops = row.get("bridge_hop_count", 2)
         pts  = cfg["w_bridge_hop"] * min(hops / cfg["bridge_hop_threshold"], 2.0)
